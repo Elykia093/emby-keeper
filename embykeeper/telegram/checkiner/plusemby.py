@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 from hashlib import sha256
 import json
+import os
+from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin
 
@@ -18,6 +20,62 @@ __ignore__ = True
 
 DEFAULT_BASE_URL = "https://mambo-hachimi.biliblili.uk"
 ACCESS_BLOCKED_MESSAGE = "站点安全验证拦截"
+
+
+def _config_file_path() -> Path | None:
+    """Return the file-backed config path, if the current config can be persisted."""
+    if os.environ.get("EK_CONFIG"):
+        return None
+
+    from embykeeper.config import config as global_config
+
+    config_file = getattr(global_config, "_conf_file", None)
+    if config_file:
+        return Path(config_file)
+    if getattr(global_config, "windows", False):
+        return Path(global_config.basedir) / "config.toml"
+    return Path.cwd() / "config.toml"
+
+
+def _is_global_site_config(site_config: dict) -> bool:
+    try:
+        from embykeeper.config import config as global_config
+
+        return global_config.checkiner.get_site_config("plusemby") is site_config
+    except Exception:
+        return False
+
+
+def _write_config_access_token(token: str | None) -> bool:
+    """Persist the site token under ``[checkiner.plusemby]`` when a TOML file is available."""
+    config_file = _config_file_path()
+    if not config_file or not config_file.is_file():
+        return False
+
+    try:
+        from tomlkit import dumps, parse
+
+        document = parse(config_file.read_text(encoding="utf-8"))
+        checkiner = document.get("checkiner")
+        if checkiner is None:
+            document["checkiner"] = {}
+            checkiner = document["checkiner"]
+        site_config = checkiner.get("plusemby")
+        if site_config is None:
+            checkiner["plusemby"] = {}
+            site_config = checkiner["plusemby"]
+
+        if token:
+            site_config["access_token"] = token
+        elif "access_token" in site_config:
+            del site_config["access_token"]
+            if not site_config:
+                del checkiner["plusemby"]
+
+        config_file.write_text(dumps(document), encoding="utf-8")
+        return True
+    except Exception:
+        return False
 
 
 def normalize_base_url(url: str | None) -> str:
@@ -231,9 +289,9 @@ class PlusembyCheckin(BaseBotCheckin):
         return f"plusemby.access_token.{sha256(identity.encode()).hexdigest()}"
 
     def cached_access_token(self) -> str:
-        """读取上次登录缓存的 JWT, 复用它可省下一次 Turnstile 求解.
+        """读取缓存中的 JWT, 复用它可省下一次 Turnstile 求解.
 
-        缓存只是优化手段, 任何读写失败都退化为"没有缓存", 不影响正常登录签到。
+        配置文件令牌优先; 此处作为配置缺失时的持久化回退。
         """
         if not self.username:
             return ""
@@ -248,16 +306,25 @@ class PlusembyCheckin(BaseBotCheckin):
     def store_access_token(self, token: str) -> None:
         if not self.username or not isinstance(token, str) or not token.strip():
             return
+        token = token.strip()
+        try:
+            if isinstance(self.config, dict):
+                self.config["access_token"] = token
+            if not _is_global_site_config(self.config) or not _write_config_access_token(token):
+                self.log.debug("访问令牌配置写入失败, 使用缓存回退")
+        except Exception as e:
+            self.log.debug(f"访问令牌配置写入失败: {e.__class__.__name__}")
+        self._store_legacy_access_token(token)
+
+    def _store_legacy_access_token(self, token: str) -> None:
         try:
             from embykeeper.cache import cache
 
-            cache.set(self._access_token_cache_key(), token.strip())
+            cache.set(self._access_token_cache_key(), token)
         except Exception as e:
             self.log.debug(f"访问令牌缓存写入失败: {e.__class__.__name__}")
 
-    def clear_access_token(self) -> None:
-        if not self.username:
-            return
+    def _clear_legacy_access_token(self) -> None:
         try:
             from embykeeper.cache import cache
 
@@ -265,10 +332,22 @@ class PlusembyCheckin(BaseBotCheckin):
         except Exception as e:
             self.log.debug(f"访问令牌缓存清理失败: {e.__class__.__name__}")
 
+    def clear_access_token(self) -> None:
+        if not self.username:
+            return
+        if self.access_token and _is_global_site_config(self.config):
+            if isinstance(self.config, dict):
+                self.config.pop("access_token", None)
+            if not _write_config_access_token(None):
+                self.log.debug("访问令牌配置清理失败")
+        elif isinstance(self.config, dict):
+            self.config.pop("access_token", None)
+        self._clear_legacy_access_token()
+
     async def login_and_cache(
         self, session: AsyncSession, *, fresh_verification: bool = False
     ) -> tuple[RunStatus, str, str, Any]:
-        """执行一次真实登录 (会消耗一次 Turnstile 求解) 并缓存所得 JWT."""
+        """执行一次真实登录 (会消耗一次 Turnstile 求解) 并保存所得 JWT."""
         settings = await self.get_verification_settings(session)
         status, message, token = await self.login(session, settings, fresh_verification=fresh_verification)
         if status != RunStatus.FAIL:
@@ -280,8 +359,11 @@ class PlusembyCheckin(BaseBotCheckin):
             return RunStatus.FAIL, "缺少账号配置"
 
         settings = None
-        # 配置中的静态令牌优先; 其次复用缓存的 JWT, 都没有才登录
+        # 配置中的令牌优先; 其次使用缓存回退, 都没有才登录
+        configured_token = bool(self.access_token)
         token = self.access_token or self.cached_access_token()
+        if token and not configured_token:
+            self.store_access_token(token)
         for attempt in range(2):
             if not token:
                 status, message, token, settings = await self.login_and_cache(
@@ -314,9 +396,11 @@ class PlusembyCheckin(BaseBotCheckin):
                 if status_code != 401:
                     return classify_checkin_response(status_code, payload)
 
-            if not self.access_token:
-                self.clear_access_token()
-            if self.access_token or attempt:
+            configured_token = bool(self.access_token)
+            if configured_token and not (self.username and self.password):
+                return RunStatus.FAIL, "登录已失效"
+            self.clear_access_token()
+            if attempt:
                 return RunStatus.FAIL, "登录已失效"
             self.log.debug("访问令牌已失效, 重新登录后复查签到状态.")
             token, settings = "", None

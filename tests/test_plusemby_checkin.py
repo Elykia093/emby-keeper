@@ -1,4 +1,5 @@
 import asyncio
+import tomllib
 from types import SimpleNamespace
 from urllib.parse import urlsplit
 
@@ -7,6 +8,66 @@ import pytest
 from embykeeper.runinfo import RunContext, RunStatus
 from embykeeper.telegram.checkin_main import CheckinerManager
 from embykeeper.telegram.checkiner import plusemby
+
+
+def test_access_token_persists_under_plusemby_config(monkeypatch, tmp_path):
+    config_file = tmp_path / "config.toml"
+    config_file.write_text("[checkiner]\ntimeout = 120\n", encoding="utf-8")
+
+    monkeypatch.setattr(plusemby, "_config_file_path", lambda: config_file)
+
+    assert plusemby._write_config_access_token("jwt-token")
+    saved = tomllib.loads(config_file.read_text(encoding="utf-8"))
+    assert saved["checkiner"]["plusemby"]["access_token"] == "jwt-token"
+
+    assert plusemby._write_config_access_token(None)
+    saved = tomllib.loads(config_file.read_text(encoding="utf-8"))
+    assert "plusemby" not in saved["checkiner"]
+
+
+def test_store_access_token_uses_plusemby_config(monkeypatch, tmp_path):
+    config_file = tmp_path / "config.toml"
+    config_file.write_text("[checkiner]\n", encoding="utf-8")
+
+    monkeypatch.setattr(plusemby, "_config_file_path", lambda: config_file)
+
+    checkin = object.__new__(plusemby.PlusembyCheckin)
+    checkin.config = {"url": "https://checkin.example", "username": "user"}
+    cached_tokens = []
+    monkeypatch.setattr(plusemby, "_is_global_site_config", lambda site_config: True)
+    monkeypatch.setattr(checkin, "_store_legacy_access_token", cached_tokens.append)
+
+    checkin.store_access_token("jwt-token")
+
+    saved = tomllib.loads(config_file.read_text(encoding="utf-8"))
+    assert saved["checkiner"]["plusemby"]["access_token"] == "jwt-token"
+    assert cached_tokens == ["jwt-token"]
+
+
+def test_account_override_token_does_not_write_global_config(monkeypatch, tmp_path):
+    config_file = tmp_path / "config.toml"
+    config_file.write_text("[checkiner]\n", encoding="utf-8")
+    monkeypatch.setattr(plusemby, "_config_file_path", lambda: config_file)
+    monkeypatch.setattr(plusemby, "_is_global_site_config", lambda site_config: False)
+
+    checkin = object.__new__(plusemby.PlusembyCheckin)
+    checkin.config = {"url": "https://checkin.example", "username": "user"}
+    checkin.log = SimpleNamespace(debug=lambda message: None)
+    cached_tokens = []
+    monkeypatch.setattr(checkin, "_store_legacy_access_token", cached_tokens.append)
+
+    checkin.store_access_token("account-token")
+
+    saved = tomllib.loads(config_file.read_text(encoding="utf-8"))
+    assert "plusemby" not in saved["checkiner"]
+    assert checkin.config["access_token"] == "account-token"
+    assert cached_tokens == ["account-token"]
+
+    monkeypatch.setattr(checkin, "_clear_legacy_access_token", lambda: None)
+    checkin.clear_access_token()
+    saved = tomllib.loads(config_file.read_text(encoding="utf-8"))
+    assert "plusemby" not in saved["checkiner"]
+    assert "access_token" not in checkin.config
 
 
 @pytest.mark.parametrize(
