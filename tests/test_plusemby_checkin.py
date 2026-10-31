@@ -1,5 +1,4 @@
 import asyncio
-import tomllib
 from types import SimpleNamespace
 from urllib.parse import urlsplit
 
@@ -10,64 +9,32 @@ from embykeeper.telegram.checkin_main import CheckinerManager
 from embykeeper.telegram.checkiner import plusemby
 
 
-def test_access_token_persists_under_plusemby_config(monkeypatch, tmp_path):
-    config_file = tmp_path / "config.toml"
-    config_file.write_text("[checkiner]\ntimeout = 120\n", encoding="utf-8")
+def test_access_token_uses_cache(monkeypatch):
+    cache_values = {}
 
-    monkeypatch.setattr(plusemby, "_config_file_path", lambda: config_file)
+    class FakeCache:
+        def get(self, key, default=None):
+            return cache_values.get(key, default)
 
-    assert plusemby._write_config_access_token("jwt-token")
-    saved = tomllib.loads(config_file.read_text(encoding="utf-8"))
-    assert saved["checkiner"]["plusemby"]["access_token"] == "jwt-token"
+        def set(self, key, value):
+            cache_values[key] = value
 
-    assert plusemby._write_config_access_token(None)
-    saved = tomllib.loads(config_file.read_text(encoding="utf-8"))
-    assert "plusemby" not in saved["checkiner"]
+        def delete(self, key):
+            cache_values.pop(key, None)
 
+    import importlib
 
-def test_store_access_token_uses_plusemby_config(monkeypatch, tmp_path):
-    config_file = tmp_path / "config.toml"
-    config_file.write_text("[checkiner]\n", encoding="utf-8")
-
-    monkeypatch.setattr(plusemby, "_config_file_path", lambda: config_file)
-
-    checkin = object.__new__(plusemby.PlusembyCheckin)
-    checkin.config = {"url": "https://checkin.example", "username": "user"}
-    cached_tokens = []
-    monkeypatch.setattr(plusemby, "_is_global_site_config", lambda site_config: True)
-    monkeypatch.setattr(checkin, "_store_legacy_access_token", cached_tokens.append)
-
-    checkin.store_access_token("jwt-token")
-
-    saved = tomllib.loads(config_file.read_text(encoding="utf-8"))
-    assert saved["checkiner"]["plusemby"]["access_token"] == "jwt-token"
-    assert cached_tokens == ["jwt-token"]
-
-
-def test_account_override_token_does_not_write_global_config(monkeypatch, tmp_path):
-    config_file = tmp_path / "config.toml"
-    config_file.write_text("[checkiner]\n", encoding="utf-8")
-    monkeypatch.setattr(plusemby, "_config_file_path", lambda: config_file)
-    monkeypatch.setattr(plusemby, "_is_global_site_config", lambda site_config: False)
-
+    cache_module = importlib.import_module("embykeeper.cache")
+    monkeypatch.setattr(cache_module, "cache", FakeCache())
     checkin = object.__new__(plusemby.PlusembyCheckin)
     checkin.config = {"url": "https://checkin.example", "username": "user"}
     checkin.log = SimpleNamespace(debug=lambda message: None)
-    cached_tokens = []
-    monkeypatch.setattr(checkin, "_store_legacy_access_token", cached_tokens.append)
 
-    checkin.store_access_token("account-token")
+    checkin.store_access_token("jwt-token")
+    assert checkin.cached_access_token() == "jwt-token"
 
-    saved = tomllib.loads(config_file.read_text(encoding="utf-8"))
-    assert "plusemby" not in saved["checkiner"]
-    assert checkin.config["access_token"] == "account-token"
-    assert cached_tokens == ["account-token"]
-
-    monkeypatch.setattr(checkin, "_clear_legacy_access_token", lambda: None)
     checkin.clear_access_token()
-    saved = tomllib.loads(config_file.read_text(encoding="utf-8"))
-    assert "plusemby" not in saved["checkiner"]
-    assert "access_token" not in checkin.config
+    assert checkin.cached_access_token() == ""
 
 
 @pytest.mark.parametrize(
@@ -244,6 +211,10 @@ def test_new_checkin_completes_successfully_and_counts_as_success(run_checkin):
     assert checkin.ctx.status == RunStatus.SUCCESS
     assert checkin.ctx.status_info == "+0 积分"
     assert any("签到成功" in entry.message and "+0 积分" in entry.message for entry in checkin.ctx.log)
+    progress = [entry.message for entry in checkin.ctx.log]
+    assert any("开始結束バンド签到" in message for message in progress)
+    assert any("正在查询今日签到状态" in message for message in progress)
+    assert any("今日尚未签到, 正在提交签到" in message for message in progress)
     assert [(method, path) for method, path, _ in session.requests] == [
         ("GET", "/api/checkin/status"),
         ("GET", "/api/settings/verification/public"),
@@ -265,6 +236,7 @@ def test_precheck_already_complete_skips_submission_and_explains_stage(run_check
     assert checkin.ctx.status == RunStatus.NONEED
     assert checkin.ctx.status_info == "签到前查询确认今日已签到, 跳过提交"
     assert any(checkin.ctx.status_info in entry.message for entry in checkin.ctx.log)
+    assert any("正在查询今日签到状态" in entry.message for entry in checkin.ctx.log)
     assert [(method, path) for method, path, _ in session.requests] == [("GET", "/api/checkin/status")]
 
 

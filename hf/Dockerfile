@@ -1,1 +1,1 @@
-FROM elykia093/emby-keeper:v7.6.8
+FROM elykia093/emby-keeper:v7.6.9

@@ -39,6 +39,8 @@
 - 优化签到器进度消息识别：识别“签到中”“正在处理”等纯进度提示后静默等待，避免触发不必要的 AI 调用；带结果关键词的复合消息仍按原逻辑解析。
 - 修复結束バンド签到结果归类：提交响应为 HTTP 2xx 且 `success=true` 时计为本次成功；单项日志区分签到前已完成与提交时重复签到。
 - 调整結束バンド访问令牌保存：登录成功后同步写入全局 `[checkiner.plusemby]` 的 `access_token` 和缓存；配置账号密码时，令牌失效会清理并重新登录，账号级配置的令牌继续按账号缓存。
+- 优化結束バンド签到日志：在控制台输出签到启动、状态查询、提交和令牌重试进度；该签到器仍需在站点列表中显式启用。
+- 修复結束バンド访问令牌保存：移除配置文件写入，令牌只通过缓存保存；配置 MongoDB 时可跨重启持久化到 MongoDB。
 
 [![build status](https://img.shields.io/github/actions/workflow/status/emby-keeper/emby-keeper/ci.yml?branch=main)](https://github.com/emby-keeper/emby-keeper/commits/main) [![pypi badge](https://img.shields.io/pypi/v/embykeeper)](https://pypi.org/project/embykeeper/) [![docker](https://img.shields.io/docker/v/elykia093/emby-keeper?label=docker)](https://hub.docker.com/r/elykia093/emby-keeper) [![docker pulls](https://img.shields.io/docker/pulls/elykia093/emby-keeper?label=pulls)](https://hub.docker.com/r/elykia093/emby-keeper) [![license badge](https://img.shields.io/github/license/emby-keeper/emby-keeper)](https://github.com/emby-keeper/emby-keeper/blob/main/LICENSE) [![telegram badge](https://img.shields.io/badge/telegram-bot-blue)](https://t.me/embykeeper_bot) [![telegram badge](https://img.shields.io/badge/telegram-channel-green)](https://t.me/embykeeper) [![telegram badge](https://img.shields.io/badge/telegram-group-violet)](https://t.me/embykeeperchat)
 
