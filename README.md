@@ -47,6 +47,7 @@
 - 修复飞了个喵签到：正确处理“未签到成功”和查询失败等文案，避免误报成功或已签到，结果回复保留菜单时不再重复点击。
 - 修复这只猫签到复核：提交后按今日签到状态确认结果，复核积分的增减、空值或缺失不再导致误报失败。
 - 修复結束バンド验证配置读取：接口明确返回失败时停止签到提交，避免异常配置触发无验证签到。
+- 修复惊蛰签到：接入 `[checkiner.ai]` 识别图片算式并精确点击数字答案，兼容消息编辑、重复更新和已签到结果，原有 `jingzhe` 站点配置继续有效。
 
 [![build status](https://img.shields.io/github/actions/workflow/status/emby-keeper/emby-keeper/ci.yml?branch=main)](https://github.com/emby-keeper/emby-keeper/commits/main) [![pypi badge](https://img.shields.io/pypi/v/embykeeper)](https://pypi.org/project/embykeeper/) [![docker](https://img.shields.io/docker/v/elykia093/emby-keeper?label=docker)](https://hub.docker.com/r/elykia093/emby-keeper) [![docker pulls](https://img.shields.io/docker/pulls/elykia093/emby-keeper?label=pulls)](https://hub.docker.com/r/elykia093/emby-keeper) [![license badge](https://img.shields.io/github/license/emby-keeper/emby-keeper)](https://github.com/emby-keeper/emby-keeper/blob/main/LICENSE) [![telegram badge](https://img.shields.io/badge/telegram-bot-blue)](https://t.me/embykeeper_bot) [![telegram badge](https://img.shields.io/badge/telegram-channel-green)](https://t.me/embykeeper) [![telegram badge](https://img.shields.io/badge/telegram-group-violet)](https://t.me/embykeeperchat)
 
@@ -164,7 +165,7 @@ docker run -v $(pwd)/embykeeper:/app --rm -it --net=host elykia093/emby-keeper -
   - 起点站: [群组](https://t.me/tdckemby)
     - 新机器人 (`tdck_new`): [机器人](https://t.me/StartTdckBot)
     - 旧机器人 (`tdck`) [机器人](https://t.me/tdck_emby_create_bot)
-  - 惊蛰 (`jingzhe`): [频道](https://t.me/jz_emby) [群组](https://t.me/jingzhe_EMBY) [机器人](https://t.me/JingzheProbot)
+  - 惊蛰 (`jingzhe`): [频道](https://t.me/jz_emby) [群组](https://t.me/jingzhe_EMBY) [机器人](https://t.me/JingzheProbot)（算式验证使用 `[checkiner.ai]`）
   - 墨云阁 (`moyunge`): [频道](https://t.me/q98e1VZocwxkZDc1) [群组](https://t.me/mobaishishuaige) [机器人](https://t.me/MoYunGeBoss_bot)
   - 电子书库: [频道](https://t.me/bookhsulife) [群组](https://t.me/libhsulife)
     - Emby 机器人签到 (`epub`): [机器人](https://t.me/akilecloud_bot)
