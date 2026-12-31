@@ -6,7 +6,7 @@ on:
       tag:
         description: Optional Docker tag to publish when running manually
         required: false
-        default: v7.6.11
+        default: v7.6.12
   release:
     types: [released]
 

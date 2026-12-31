@@ -3,7 +3,7 @@ from datetime import datetime, timedelta
 import random
 import re
 from abc import ABC, abstractmethod
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from enum import Flag, auto
 import string
 import time
@@ -151,6 +151,7 @@ class BotCheckin(BaseBotCheckin):
 
     group_pool = AsyncCountPool(base=2000)
     interval_pool = {}
+    followup_delay = 0
 
     # fmt: off
     name: str = None  # 签到器的名称
@@ -325,13 +326,22 @@ class BotCheckin(BaseBotCheckin):
             self.ctx.status = RunStatus.RUNNING
 
             try:
-                async with self.listener():
+                async with AsyncExitStack() as listeners:
+                    await listeners.enter_async_context(self.listener())
                     try:
                         if self.bot_use_history is None:
                             await self.send_checkin()
                         elif not await self.walk_history(self.bot_use_history):
                             await self.send_checkin()
                         await asyncio.wait_for(self.finished.wait(), self.timeout)
+                        # 先退出监听，避免把随后发来的奖励图片当成验证码。
+                        if (
+                            self.followup_delay
+                            and not self.chat_name
+                            and self.ctx.status == RunStatus.SUCCESS
+                        ):
+                            await listeners.aclose()
+                            await asyncio.sleep(self.followup_delay)
                     finally:
                         try:
                             if await asyncio.wait_for(self.cleanup(), 3):

@@ -118,4 +118,4 @@ class TemplateACheckin(BotCheckin):
 
 
 def use(**kw):
-    return type("TemplatedClass", (TemplateACheckin,), kw)
+    return type("TemplatedClass", (TemplateACheckin,), {**kw, "followup_delay": 10})
