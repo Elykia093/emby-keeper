@@ -41,6 +41,12 @@
 - 调整結束バンド访问令牌保存：登录成功后同步写入全局 `[checkiner.plusemby]` 的 `access_token` 和缓存；配置账号密码时，令牌失效会清理并重新登录，账号级配置的令牌继续按账号缓存。
 - 优化結束バンド签到日志：在控制台输出签到启动、状态查询、提交和令牌重试进度；该签到器仍需在站点列表中显式启用。
 - 修复結束バンド访问令牌保存：移除配置文件写入，令牌只通过缓存保存；配置 MongoDB 时可跨重启持久化到 MongoDB。
+- 调整結束バンド签到：改用 Telegram MINIAPP 授权与签到并复核结果，无需网站账号密码或访问令牌，保留 `plusemby` 站点名并支持 YesCaptcha 验证。
+- 新增这只猫签到器：通过 `@zzmeb_bot` 的 Telegram MINIAPP 登录和签到，支持已签到跳过及结果复核，使用 `zzm` 显式启用，无需配置网站账号密码。
+- 修复 CC 公益签到：兼容正文和图片说明中的菜单，优先处理成功和失败结果，避免带菜单的结果回复重复点击或漏掉重试。
+- 修复飞了个喵签到：正确处理“未签到成功”和查询失败等文案，避免误报成功或已签到，结果回复保留菜单时不再重复点击。
+- 修复这只猫签到复核：提交后按今日签到状态确认结果，复核积分的增减、空值或缺失不再导致误报失败。
+- 修复結束バンド验证配置读取：接口明确返回失败时停止签到提交，避免异常配置触发无验证签到。
 
 [![build status](https://img.shields.io/github/actions/workflow/status/emby-keeper/emby-keeper/ci.yml?branch=main)](https://github.com/emby-keeper/emby-keeper/commits/main) [![pypi badge](https://img.shields.io/pypi/v/embykeeper)](https://pypi.org/project/embykeeper/) [![docker](https://img.shields.io/docker/v/elykia093/emby-keeper?label=docker)](https://hub.docker.com/r/elykia093/emby-keeper) [![docker pulls](https://img.shields.io/docker/pulls/elykia093/emby-keeper?label=pulls)](https://hub.docker.com/r/elykia093/emby-keeper) [![license badge](https://img.shields.io/github/license/emby-keeper/emby-keeper)](https://github.com/emby-keeper/emby-keeper/blob/main/LICENSE) [![telegram badge](https://img.shields.io/badge/telegram-bot-blue)](https://t.me/embykeeper_bot) [![telegram badge](https://img.shields.io/badge/telegram-channel-green)](https://t.me/embykeeper) [![telegram badge](https://img.shields.io/badge/telegram-group-violet)](https://t.me/embykeeperchat)
 
@@ -197,6 +203,8 @@ docker run -v $(pwd)/embykeeper:/app --rm -it --net=host elykia093/emby-keeper -
     - Ciji (`ciji`): [机器人](https://t.me/MM_nastool_bot)
     - StarCat (`starcat`): [频道](https://t.me/StarCatEmby) [群组](https://t.me/StarCatEmby) [机器人](https://t.me/StarCatBot)
     - 音海拾贝 (`navidrome`): [频道](https://t.me/navidrom_notify) [群组](https://t.me/navidrom_talk) [机器人](https://t.me/navidrome_bot)
+    - 結束バンド (`plusemby`): [机器人](https://t.me/Bocchi_the_Roc_bot) (MINIAPP 签到)
+    - 这只猫 (`zzm`): [机器人](https://t.me/zzmeb_bot) (MINIAPP 签到)
 
     <!-- #endregion checkiner-beta-sites -->
   - 关服, 无响应, 或已停用签到功能 (默认禁用, 请参考[教程文档](https://emby-keeper.github.io/guide/配置文件#service-子项)启用):

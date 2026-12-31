@@ -1,42 +1,25 @@
 from __future__ import annotations
 
 import asyncio
-from hashlib import sha256
-import json
 from typing import Any
-from urllib.parse import urljoin
+from urllib.parse import parse_qs, quote, urljoin, urlsplit, urlunsplit
 
+from curl_cffi import CurlOpt
 from curl_cffi.requests import AsyncSession, RequestsError
+from pyrogram.errors import RPCError
+from pyrogram.raw.functions.messages import RequestMainWebView
+from pyrogram.raw.types import InputPeerUser, InputUser
 
 from embykeeper.runinfo import RunStatus
 from embykeeper.turnstile import TurnstileService
 from embykeeper.utils import get_proxy_str, truncate_str
 
+from .. import get_telegram_proxy_str
 from ._base import BaseBotCheckin
 
 __ignore__ = True
 
-DEFAULT_BASE_URL = "https://mambo-hachimi.biliblili.uk"
 ACCESS_BLOCKED_MESSAGE = "站点安全验证拦截"
-
-
-def normalize_base_url(url: str | None) -> str:
-    base = (url or DEFAULT_BASE_URL).strip().rstrip("/")
-    if not base.startswith(("http://", "https://")):
-        base = f"https://{base}"
-    return base
-
-
-def build_login_payload(
-    username: str, password: str, verification_token: str | None = None
-) -> dict[str, str]:
-    payload = {
-        "userName": username.strip(),
-        "password": password,
-        "recaptchaToken": "",
-        "verificationToken": verification_token or "",
-    }
-    return payload
 
 
 def extract_message(payload: Any, fallback: str = "") -> str:
@@ -55,18 +38,14 @@ def verification_required(settings: Any, action: str) -> bool:
     action_settings = settings.get(action)
     if not isinstance(action_settings, dict):
         return False
-    verification_type = action_settings.get("type")
-    return bool(action_settings.get("enabled") and verification_type != "none")
+    return bool(action_settings.get("type") and action_settings["type"] != "none")
 
 
 def verification_site_key(settings: Any, action: str) -> str:
-    """取出该动作对应的 Turnstile siteKey, 缺失时返回空串."""
-    if not isinstance(settings, dict):
+    if not isinstance(settings, dict) or not isinstance(settings.get(action), dict):
         return ""
-    action_settings = settings.get(action)
-    if not isinstance(action_settings, dict):
-        return ""
-    return str(action_settings.get("siteKey") or "").strip()
+    key = settings[action].get("siteKey")
+    return key.strip() if isinstance(key, str) else ""
 
 
 def classify_status_response(status_code: int, payload: Any) -> tuple[RunStatus, str]:
@@ -74,14 +53,11 @@ def classify_status_response(status_code: int, payload: Any) -> tuple[RunStatus,
         return RunStatus.FAIL, "登录已失效"
     if status_code == 403:
         return RunStatus.FAIL, ACCESS_BLOCKED_MESSAGE
-    if not 200 <= status_code < 300 or not isinstance(payload, dict):
+    if not 200 <= status_code < 300 or not isinstance(payload, dict) or payload.get("success") is not True:
         return RunStatus.FAIL, extract_message(payload, "获取签到状态失败")
-    if payload.get("success") is False:
-        return RunStatus.FAIL, extract_message(payload, "获取签到状态失败")
-    checked_in = payload.get("hasCheckedInToday")
-    if checked_in is True:
+    if payload.get("hasCheckedInToday") is True:
         return RunStatus.NONEED, "签到前查询确认今日已签到, 跳过提交"
-    if checked_in is False:
+    if payload.get("hasCheckedInToday") is False:
         return RunStatus.RUNNING, "尚未签到"
     return RunStatus.FAIL, extract_message(payload, "签到状态响应异常")
 
@@ -92,20 +68,16 @@ def classify_checkin_response(status_code: int, payload: Any) -> tuple[RunStatus
     if status_code == 403:
         return RunStatus.FAIL, ACCESS_BLOCKED_MESSAGE
     if not isinstance(payload, dict):
-        return RunStatus.FAIL, extract_message(payload, "签到失败")
-
-    success = payload.get("success") is True
-    if 200 <= status_code < 300 and success:
-        amount = payload.get("amount")
-        currency = payload.get("currencyUnit")
-        if amount is not None and currency:
+        return RunStatus.FAIL, "签到失败"
+    if 200 <= status_code < 300 and payload.get("success") is True:
+        amount, currency = payload.get("amount"), payload.get("currencyUnit")
+        if type(amount) in (int, float) and isinstance(currency, str) and currency:
             return RunStatus.SUCCESS, f"+{amount} {currency}"
         return RunStatus.SUCCESS, extract_message(payload, "签到成功")
-
     if (
         (200 <= status_code < 300 or status_code in {400, 409})
-        and not success
-        and payload.get("hasCheckedIn") is True
+        and payload.get("success") is False
+        and (payload.get("hasCheckedIn") is True or payload.get("hasCheckedInToday") is True)
     ):
         return RunStatus.NONEED, "提交时站点确认今日已签到"
     return RunStatus.FAIL, extract_message(payload, "签到失败")
@@ -113,244 +85,231 @@ def classify_checkin_response(status_code: int, payload: Any) -> tuple[RunStatus
 
 class PlusembyCheckin(BaseBotCheckin):
     name = "結束バンド"
+    bot_username = "Bocchi_the_Roc_bot"
 
-    @property
-    def base_url(self) -> str:
-        return normalize_base_url(self.config.get("url"))
-
-    @property
-    def username(self) -> str:
-        return str(self.config.get("username") or "").strip()
-
-    @property
-    def password(self) -> str:
-        return str(self.config.get("password") or "")
-
-    @property
-    def access_token(self) -> str:
-        return str(self.config.get("access_token") or "").strip()
-
-    @property
-    def use_proxy(self) -> bool:
-        return self.config.get("use_proxy", False) is True
+    async def open_mini_app(self) -> str:
+        peer = await self.client.resolve_peer(self.bot_username)
+        if not isinstance(peer, InputPeerUser):
+            raise RuntimeError("无法解析 MINIAPP 机器人")
+        result = await self.client.invoke(
+            RequestMainWebView(
+                peer=peer,
+                bot=InputUser(user_id=peer.user_id, access_hash=peer.access_hash),
+                platform="web",
+            )
+        )
+        url = getattr(result, "url", None)
+        if not isinstance(url, str):
+            raise RuntimeError("无法取得 MINIAPP 登录地址")
+        try:
+            parsed = urlsplit(url)
+            if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
+                raise ValueError
+            parsed.port
+        except ValueError:
+            raise RuntimeError("MINIAPP 登录地址无效") from None
+        query, fragment = parse_qs(parsed.query, keep_blank_values=True), parse_qs(
+            parsed.fragment, keep_blank_values=True
+        )
+        init_data = query.get("tgWebAppData", []) + fragment.get("tgWebAppData", [])
+        if len(init_data) != 1 or not init_data[0].strip():
+            raise RuntimeError("无法取得有效的 Telegram MINIAPP 授权数据")
+        self._base_url = urlunsplit((parsed.scheme, parsed.netloc, "", "", ""))
+        self._miniapp_url = urlunsplit((parsed.scheme, parsed.netloc, parsed.path or "/", "", ""))
+        return init_data[0]
 
     def api_url(self, path: str) -> str:
-        return urljoin(f"{self.base_url}/", path.lstrip("/"))
+        return urljoin(f"{self._base_url}/", path.lstrip("/"))
 
     def client_headers(self) -> dict[str, str]:
         headers = {
             "Accept": "application/json, text/plain, */*",
-            "Origin": self.base_url,
-            "Referer": self.api_url("/login"),
+            "Origin": self._base_url,
+            "Referer": self._miniapp_url,
         }
         if self.config.get("useragent"):
             headers["User-Agent"] = str(self.config["useragent"])
         return headers
+
+    def request_proxy(self) -> str | None:
+        if "use_proxy" not in self.config:
+            return get_telegram_proxy_str(curl=True)
+        if self.config["use_proxy"] is not True:
+            return None
+        from embykeeper.config import config as global_config
+
+        return get_proxy_str(global_config.proxy, curl=True)
+
+    def redact_message(self, message: str) -> str:
+        for secret in self._secrets:
+            message = message.replace(secret, "[REDACTED]").replace(quote(secret, safe=""), "[REDACTED]")
+        return truncate_str(message, 200)
 
     async def request_json(self, session: AsyncSession, method: str, path: str, **kwargs) -> tuple[int, Any]:
         response = await session.request(method, self.api_url(path), **kwargs)
         try:
             payload = response.json()
         except ValueError:
-            payload = {"message": truncate_str(response.text, 200) or "服务返回非 JSON 响应"}
+            payload = {"message": "MINIAPP 返回非 JSON 响应"}
+        if isinstance(payload, dict):
+            for key in ("token", "access_token"):
+                if isinstance(payload.get(key), str) and payload[key]:
+                    self._secrets.append(payload[key])
+            for key in ("message", "msg", "detail", "error"):
+                if isinstance(payload.get(key), str):
+                    payload[key] = self.redact_message(payload[key])
         return response.status_code, payload
 
-    async def get_verification_settings(self, session: AsyncSession) -> Any:
-        status_code, payload = await self.request_json(session, "GET", "/api/settings/verification/public")
-        if status_code == 403:
+    async def get_verification_settings(self, session: AsyncSession) -> dict:
+        status, payload = await self.request_json(session, "GET", "/api/settings/verification/public")
+        if status == 403:
             raise RuntimeError(ACCESS_BLOCKED_MESSAGE)
-        if status_code >= 400 or not isinstance(payload, dict):
-            raise RuntimeError("无法读取验证配置")
+        if not 200 <= status < 300 or not isinstance(payload, dict):
+            raise RuntimeError("无法读取签到验证配置")
+        if payload.get("success") is False:
+            raise RuntimeError("无法读取签到验证配置")
+        action = payload.get("checkin")
+        if (
+            not isinstance(action, dict)
+            or not isinstance(action.get("type"), str)
+            or not action["type"].strip()
+        ):
+            raise RuntimeError("签到验证配置响应异常")
         return payload
-
-    def configured_verification_token(self, action: str) -> str:
-        return str(self.config.get(f"{action}_verification_token") or "").strip()
 
     def _turnstile_service(self) -> TurnstileService:
         from embykeeper.config import config as global_config
 
-        t = getattr(global_config, "turnstile", None)
+        settings = getattr(global_config, "turnstile", None)
         return TurnstileService(
-            yescaptcha_key=(getattr(t, "yescaptcha_key", None) or "") if t else "",
+            yescaptcha_key=(getattr(settings, "yescaptcha_key", None) or "") if settings else ""
         )
 
-    async def resolve_verification_token(self, settings: Any, action: str, *, fresh: bool = False) -> str:
-        """取得该动作所需的 Turnstile token.
-
-        优先使用配置中的静态 token (便于临时排障); 站点要求验证时改为实时求解,
-        因为 Turnstile token 一次性且很快过期, 写死在配置里对定时任务无意义。
-        """
-        configured = self.configured_verification_token(action)
-        if configured and not fresh:
-            return configured
+    async def resolve_verification_token(self, settings: dict, action: str) -> str:
         if not verification_required(settings, action):
+            return ""
+        if settings[action]["type"] != "cloudflare_turnstile_v2":
+            self.log.warning("该站点的签到验证类型暂不支持.")
             return ""
         site_key = verification_site_key(settings, action)
         if not site_key:
-            self.log.warning(f"站点要求 {action} 验证但未提供 siteKey, 无法求解.")
+            self.log.warning("站点要求 Turnstile 验证但未提供 siteKey.")
             return ""
+        self.log.info("正在完成签到所需的 Turnstile 验证.")
         try:
             service = self._turnstile_service()
-            token = await service.solve_turnstile_async(
-                self.api_url("/login"), site_key, timeout=float(self.timeout)
-            )
-        except Exception as e:
-            self.log.warning(f"Turnstile 求解失败 ({action}): {e.__class__.__name__}: {e}")
+        except RuntimeError:
+            self.log.warning("无法初始化 YesCaptcha, 请检查 [turnstile].yescaptcha_key 或 YESCAPTCHA_KEY.")
             return ""
-        return str(token or "").strip()
+        try:
+            token = await service.solve_turnstile_async(
+                self._miniapp_url, site_key, timeout=min(float(self.timeout), 120.0)
+            )
+        except Exception as error:
+            self.log.warning(f"Turnstile 求解失败: {error.__class__.__name__}.")
+            return ""
+        if not isinstance(token, str) or not token.strip():
+            return ""
+        self._secrets.append(token.strip())
+        return token.strip()
 
-    async def login(
-        self, session: AsyncSession, settings: Any, *, fresh_verification: bool = False
-    ) -> tuple[RunStatus, str, str]:
-        if self.access_token:
-            return RunStatus.RUNNING, "已使用访问令牌", self.access_token
-        if not self.username or not self.password:
-            return RunStatus.FAIL, "缺少账号配置", ""
-
-        verification_token = await self.resolve_verification_token(
-            settings, "login", fresh=fresh_verification
-        )
-        if verification_required(settings, "login") and not verification_token:
-            return RunStatus.FAIL, "登录需要 Turnstile 验证", ""
-
+    async def run_api_flow(self, session: AsyncSession, init_data: str) -> tuple[RunStatus, str]:
+        page = await session.request("GET", self._miniapp_url, headers={"Accept": "text/html"})
+        if page.status_code == 403 or "cf-chl-" in page.text.lower() or "just a moment" in page.text.lower():
+            return RunStatus.FAIL, ACCESS_BLOCKED_MESSAGE
+        if not 200 <= page.status_code < 300:
+            return RunStatus.FAIL, "无法打开 MINIAPP 页面"
+        self.log.info("正在使用 Telegram MINIAPP 授权登录.")
         status_code, payload = await self.request_json(
             session,
             "POST",
-            "/api/auth/login",
-            json=build_login_payload(self.username, self.password, verification_token),
+            "/api/telegram-miniapp/auth",
+            json={"telegramId": self.client.me.id, "initData": init_data},
         )
         if status_code == 403:
-            return RunStatus.FAIL, ACCESS_BLOCKED_MESSAGE, ""
-        token = payload.get("token") if isinstance(payload, dict) else None
-        if status_code >= 400 or not isinstance(token, str) or not token.strip():
-            return RunStatus.FAIL, extract_message(payload, "登录失败"), ""
-        return RunStatus.RUNNING, "登录成功", token.strip()
-
-    def _access_token_cache_key(self) -> str:
-        identity = json.dumps([self.base_url, self.username], ensure_ascii=False)
-        return f"plusemby.access_token.{sha256(identity.encode()).hexdigest()}"
-
-    def cached_access_token(self) -> str:
-        """读取上次登录缓存的 JWT, 复用它可省下一次 Turnstile 求解."""
-        if not self.username:
-            return ""
-        try:
-            from embykeeper.cache import cache
-
-            token = cache.get(self._access_token_cache_key())
-            return token.strip() if isinstance(token, str) else ""
-        except Exception:
-            return ""
-
-    def store_access_token(self, token: str) -> None:
-        if not self.username or not isinstance(token, str) or not token.strip():
-            return
-        try:
-            from embykeeper.cache import cache
-
-            cache.set(self._access_token_cache_key(), token.strip())
-        except Exception as e:
-            self.log.debug(f"访问令牌缓存写入失败: {e.__class__.__name__}")
-
-    def clear_access_token(self) -> None:
-        if not self.username:
-            return
-        try:
-            from embykeeper.cache import cache
-
-            cache.delete(self._access_token_cache_key())
-        except Exception as e:
-            self.log.debug(f"访问令牌缓存清理失败: {e.__class__.__name__}")
-
-    async def login_and_cache(
-        self, session: AsyncSession, *, fresh_verification: bool = False
-    ) -> tuple[RunStatus, str, str, Any]:
-        """执行一次真实登录 (会消耗一次 Turnstile 求解) 并缓存所得 JWT."""
+            return RunStatus.FAIL, ACCESS_BLOCKED_MESSAGE
+        user = payload.get("user") if isinstance(payload, dict) else None
+        if (
+            not 200 <= status_code < 300
+            or not isinstance(payload, dict)
+            or payload.get("success") is not True
+            or not isinstance(user, dict)
+        ):
+            return RunStatus.FAIL, extract_message(payload, "MINIAPP 登录失败, 请先在机器人中绑定账号")
+        if str(user.get("telegramId")) != str(self.client.me.id):
+            return RunStatus.FAIL, "MINIAPP 绑定账号与当前 Telegram 用户不一致"
+        headers = {"X-Telegram-Init-Data": init_data}
+        self.log.info("正在查询今日签到状态.")
+        status_code, payload = await self.request_json(
+            session, "GET", "/api/telegram-miniapp/checkin/status", headers=headers
+        )
+        status, message = classify_status_response(status_code, payload)
+        if status != RunStatus.RUNNING:
+            return status, message
         settings = await self.get_verification_settings(session)
-        status, message, token = await self.login(session, settings, fresh_verification=fresh_verification)
-        if status != RunStatus.FAIL:
-            self.store_access_token(token)
-        return status, message, token, settings
-
-    async def run_api_flow(self, session: AsyncSession) -> tuple[RunStatus, str]:
-        if not self.access_token and (not self.username or not self.password):
-            return RunStatus.FAIL, "缺少账号配置"
-
-        settings = None
-        # 配置中的静态令牌优先; 其次复用缓存的 JWT, 都没有才登录
-        token = self.access_token or self.cached_access_token()
-        for attempt in range(2):
-            if not token:
-                self.log.info("没有可复用的访问令牌, 正在登录.")
-                status, message, token, settings = await self.login_and_cache(
-                    session, fresh_verification=bool(attempt)
-                )
-                if status == RunStatus.FAIL:
-                    return status, message
-
-            self.log.info("正在查询今日签到状态.")
-            headers = {"Authorization": f"Bearer {token}"}
-            status_code, payload = await self.request_json(
-                session, "GET", "/api/checkin/status", headers=headers
-            )
-            if status_code != 401:
-                status, message = classify_status_response(status_code, payload)
-                if status != RunStatus.RUNNING:
-                    return status, message
-                self.log.info("今日尚未签到, 正在提交签到.")
-                if settings is None:
-                    settings = await self.get_verification_settings(session)
-
-                verification_token = await self.resolve_verification_token(
-                    settings, "checkin", fresh=bool(attempt)
-                )
-                if verification_required(settings, "checkin") and not verification_token:
-                    return RunStatus.FAIL, "签到需要 Turnstile 验证"
-
-                body = {"verificationToken": verification_token} if verification_token else {}
-                status_code, payload = await self.request_json(
-                    session, "POST", "/api/checkin", headers=headers, json=body
-                )
-                if status_code != 401:
-                    return classify_checkin_response(status_code, payload)
-
-            if not self.access_token:
-                self.clear_access_token()
-            if self.access_token or attempt:
-                return RunStatus.FAIL, "登录已失效"
-            self.log.info("访问令牌已失效, 正在重新登录并重试签到.")
-            token, settings = "", None
+        token = await self.resolve_verification_token(settings, "checkin")
+        if verification_required(settings, "checkin") and not token:
+            return RunStatus.FAIL, "无法完成签到所需的验证"
+        self.log.info("今日尚未签到, 正在提交签到.")
+        status_code, payload = await self.request_json(
+            session,
+            "POST",
+            "/api/telegram-miniapp/checkin",
+            headers=headers,
+            json={"verificationToken": token} if token else {},
+        )
+        status, message = classify_checkin_response(status_code, payload)
+        if status not in (RunStatus.SUCCESS, RunStatus.NONEED):
+            return status, message
+        self.log.info("正在复核签到结果.")
+        status_code, payload = await self.request_json(
+            session, "GET", "/api/telegram-miniapp/checkin/status", headers=headers
+        )
+        verified, detail = classify_status_response(status_code, payload)
+        if verified != RunStatus.NONEED:
+            return RunStatus.FAIL, f"签到提交后未能确认今日已签到: {detail}"
+        return status, message
 
     async def start(self):
-        from embykeeper.config import config as global_config
-
         self.ctx.start(RunStatus.INITIALIZING)
         self.ctx.status = RunStatus.RUNNING
-        self.log.info("开始結束バンド签到.")
-
-        api_proxy = get_proxy_str(global_config.proxy, curl=True) if self.use_proxy else None
+        self._secrets = []
+        self.log.info("开始結束バンド签到, 正在打开 Telegram MINIAPP.")
         try:
-            async with (
-                asyncio.timeout(float(self.timeout)),
-                AsyncSession(
-                    proxy=api_proxy,
+            async with asyncio.timeout(float(self.timeout)):
+                if type(getattr(self.client.me, "id", None)) is not int or self.client.me.id <= 0:
+                    raise RuntimeError("无法取得当前 Telegram 用户身份")
+                init_data = await self.open_mini_app()
+                self._secrets.append(init_data)
+                proxy = self.request_proxy()
+                async with AsyncSession(
+                    proxy=proxy,
+                    curl_options={CurlOpt.PROXY: ""} if proxy is None else {},
                     impersonate="edge",
-                    allow_redirects=True,
+                    allow_redirects=False,
                     timeout=float(self.timeout),
                     headers=self.client_headers(),
-                ) as session,
-            ):
-                status, message = await self.run_api_flow(session)
+                ) as session:
+                    status, message = await self.run_api_flow(session, init_data)
+                    message = self.redact_message(message)
+        except asyncio.CancelledError:
+            self.ctx.finish(RunStatus.CANCELLED, "签到已取消")
+            raise
         except TimeoutError:
             self.log.warning("签到超过总超时时间, 已停止当前请求和验证码求解.")
             return self.ctx.finish(RunStatus.FAIL, "签到超时")
+        except RPCError as error:
+            self.log.warning(f"无法打开 Telegram MINIAPP: {error.__class__.__name__}.")
+            return self.ctx.finish(RunStatus.FAIL, "Telegram MINIAPP 授权失败")
         except (RequestsError, OSError) as error:
-            self.log.warning(f"无法连接到結束バンド页面或接口 ({error.__class__.__name__}).")
+            self.log.warning(f"无法连接 MINIAPP 接口: {error.__class__.__name__}.")
             return self.ctx.finish(RunStatus.FAIL, "网络错误")
         except RuntimeError as error:
-            # get_verification_settings 以异常表达 "安全验证拦截/无法读取配置", 转为具体的失败原因
-            self.log.warning(f"签到失败: {truncate_str(str(error), 80)}")
-            return self.ctx.finish(RunStatus.FAIL, str(error))
+            message = self.redact_message(str(error))
+            self.log.warning(f"签到失败: {message}")
+            return self.ctx.finish(RunStatus.FAIL, message)
+        finally:
+            self._secrets.clear()
         if status == RunStatus.SUCCESS:
             self.log.info(f"[yellow]签到成功[/]: {truncate_str(message, 80)}")
         elif status == RunStatus.NONEED:
